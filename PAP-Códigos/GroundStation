@@ -1,0 +1,293 @@
+/***************************************************************************************************
+*  Programmer.....: (C) 2026 . Diogo Ferreira
+*  Date...........: 12/01/2026
+*  Changes........: None
+*  Description....: Weather Station
+*
+*  Hardware
+*  Seeed Studio XIAO ESP32-C3; Keyestudio KS0348, green LED and Display LCD OLED 0,91'' 128x32.
+****************************************************************************************************/
+
+/***************************************************************************************************
+*  Includes
+****************************************************************************************************/
+#include <Wire.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+
+/***************************************************************************************************
+*  Definitions and Constants
+****************************************************************************************************/
+const byte LED_GREEN = D10;
+
+const byte SENSOR_KS0348_I2C_ADDRESS = 0x44;
+const byte SENSOR_KS0348_DATA_SIZE = 6;
+const byte SENSOR_KS0348_READ_DELAY = 20;
+
+const byte OLED_SCREEN_WIDTH = 128;
+const byte OLED_SCREEN_HEIGHT = 32;
+const byte OLED_RESET = -1;
+const byte OLED_SCREEN_ADDRESS = 0x3C;
+const byte OLED_TITLE_TEXT_SIZE = 1;
+const byte OLED_DATA_TEXT_SIZE = 2;
+const byte OLED_ERROR_TEXT_SIZE = 1;
+const int OLED_TITLE_DELAY = 3000;
+const int OLED_ERROR_DELAY = 5000;
+
+const unsigned long INTERVAL_TIME = 5000; // 5 seconds
+
+const int BAUDRATE = 115200;
+
+// Wi-Fi credentials
+const char* SSID = "A34 de Diogo";
+const char* PASSWORD = "diogo2929";
+
+// UDP settings
+const char* GROUND_IP = "10.192.145.216";
+const unsigned int GROUND_PORT = 5005;
+WiFiUDP udp;
+
+/***************************************************************************************************
+*  Enumerations
+****************************************************************************************************/
+typedef enum {
+    INIT_SYSTEM,
+    CONNECT_WIFI,
+    READ_SENSOR,
+    SEND_DATA,
+    WAIT_INTERVAL,
+    ERROR_STATE
+} SystemState;
+
+typedef enum {
+    ERROR_NONE,
+    ERROR_WIFI,
+    ERROR_SENSOR,
+    ERROR_SEND
+} ErrorCode;
+
+/***************************************************************************************************
+*  Global Variables
+****************************************************************************************************/
+SystemState state = INIT_SYSTEM;
+ErrorCode error = ERROR_NONE;
+
+unsigned long previousMillis = 0;
+
+float temperature = 0.0;
+float humidity = 0.0;
+
+/***************************************************************************************************
+*  Objects
+****************************************************************************************************/
+Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+/***************************************************************************************************
+*  Function prototypes
+****************************************************************************************************/
+void initHardware(void);
+bool readSensor(void);
+void updateSerialMonitor(void);
+void updateDisplay(void);
+bool connectWiFi(void);
+bool sendDataUDP(float temp, float hum);
+
+/***************************************************************************************************
+*  Setup
+****************************************************************************************************/
+void setup(void) {
+    Serial.begin(BAUDRATE);
+    pinMode(LED_GREEN, OUTPUT);
+}
+
+/***************************************************************************************************
+*  Main loop
+****************************************************************************************************/
+void loop(void) {
+    switch(state) {
+        case INIT_SYSTEM: {
+            initHardware();
+            state = CONNECT_WIFI;
+            break;
+        }
+        case CONNECT_WIFI: {
+            if(connectWiFi()) {
+                state = READ_SENSOR;
+            } else {
+                error = ERROR_WIFI;
+                state = ERROR_STATE;
+            }
+            break;
+        }
+        case READ_SENSOR: {
+            if(readSensor()) {
+                updateSerialMonitor();
+                updateDisplay();
+                state = SEND_DATA;
+            } else {
+                error = ERROR_SENSOR;
+                state = ERROR_STATE;
+            }
+            break;
+        }
+        case SEND_DATA: {
+            if(sendDataUDP(temperature, humidity)) {
+                previousMillis = millis();
+                state = WAIT_INTERVAL;
+            } else {
+                error = ERROR_SEND;
+                state = ERROR_STATE;
+            }
+            break;
+        }
+        case WAIT_INTERVAL: {
+            if(millis() - previousMillis >= INTERVAL_TIME) {
+                state = READ_SENSOR;
+            }
+            break;
+        }
+        case ERROR_STATE: {
+            String msgErro;
+
+            if(error == ERROR_WIFI) {
+                msgErro = "Wi-Fi Error!";
+            }
+            else if(error == ERROR_SENSOR) {
+                msgErro = "Sensor Error!";
+            }
+            else if(error == ERROR_SEND) {
+                msgErro = "Sending Error!";
+            }
+            else {
+                msgErro = "General Error!";
+            }
+
+            Serial.println(msgErro);
+
+            display.clearDisplay();
+            display.setTextSize(OLED_ERROR_TEXT_SIZE);
+            display.setCursor(0, 0);
+            display.println(msgErro);
+            display.display();
+
+            delay(OLED_ERROR_DELAY);
+
+            state = CONNECT_WIFI;
+            break;
+        }
+        default:    {
+            break;
+        }
+    }
+}
+
+/***************************************************************************************************
+*  Functions
+****************************************************************************************************/
+void initHardware(void) {
+    digitalWrite(LED_GREEN, HIGH);
+
+    Wire.begin();
+
+    if(!display.begin(SSD1306_SWITCHCAPVCC, OLED_SCREEN_ADDRESS)) {
+        Serial.println("OLED Error");
+        while(1);
+    }
+
+    display.clearDisplay();
+    display.setTextSize(OLED_TITLE_TEXT_SIZE);
+    display.setTextColor(WHITE);
+    display.setCursor(0, 0);
+    display.println("Weather Station");
+    display.display();
+    delay(OLED_TITLE_DELAY);
+    display.clearDisplay();
+}
+
+bool readSensor(void) {
+    unsigned int data[SENSOR_KS0348_DATA_SIZE];
+
+    Wire.beginTransmission(SENSOR_KS0348_I2C_ADDRESS);
+    Wire.write(0x2C);
+    Wire.write(0x06);
+
+    if(Wire.endTransmission() != 0)
+        return false;
+
+    delay(SENSOR_KS0348_READ_DELAY);
+
+    Wire.requestFrom(SENSOR_KS0348_I2C_ADDRESS, SENSOR_KS0348_DATA_SIZE);
+
+    if(Wire.available() != SENSOR_KS0348_DATA_SIZE)
+        return false;
+
+    for(int i = 0; i < SENSOR_KS0348_DATA_SIZE; i++)
+        data[i] = Wire.read();
+
+    temperature = ((((data[0] * 256.0) + data[1]) * 175) / 65535.0) - 45;
+    humidity    = ((((data[3] * 256.0) + data[4]) * 100) / 65535.0);
+
+    return true;
+}
+
+void updateSerialMonitor(void) {
+    Serial.print("T: ");
+    Serial.print(temperature);
+    Serial.print(" C  |  H: ");
+    Serial.print(humidity);
+    Serial.println(" %");
+}
+
+void updateDisplay(void) {
+    display.clearDisplay();
+    display.setTextSize(OLED_DATA_TEXT_SIZE);
+    display.setCursor(0, 0);
+
+    display.print("T: ");
+    display.print(temperature, 1);
+    display.println(" C");
+
+    display.print("H: ");
+    display.print(humidity, 1);
+    display.println(" %");
+
+    display.display();
+}
+
+bool connectWiFi(void) {
+    Serial.print("Connecting to Wi-Fi...");
+    WiFi.begin(SSID, PASSWORD);
+    unsigned long startAttempt = millis();
+
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+        delay(500);
+        Serial.print(".");
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("Connected!");
+        return true;
+    } else {
+        Serial.println("Failed to connect");
+        return false;
+    }
+}
+
+bool sendDataUDP(float temp, float hum) {
+    char buffer[50];
+
+    snprintf(buffer, sizeof(buffer), "T:%.1f;H:%.1f", temp, hum);
+
+    udp.beginPacket(GROUND_IP, GROUND_PORT);
+    udp.write((uint8_t*)buffer, strlen(buffer));
+    if (udp.endPacket() == 1) {
+        Serial.println("Data sent via UDP");
+        return true;
+    } else {
+        Serial.println("UDP send failed");
+        return false;
+    }
+}
